@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripo-studio-mcp"
+version = "1.0.0"
+description = "Zero-dependency local MCP stdio server for the Tripo V3 OpenAPI with strict spending guards, SSRF protection, and dry-run-by-default workflows."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Luca (BipoXDXD)" },
+]
+keywords = [
+  "mcp",
+  "model-context-protocol",
+  "tripo",
+  "tripo3d",
+  "3d-generation",
+  "openapi",
+  "claude-code",
+  "codex",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/BipoXDXD/tripo-studio-mcp"
+Repository = "https://github.com/BipoXDXD/tripo-studio-mcp"
+Issues = "https://github.com/BipoXDXD/tripo-studio-mcp/issues"
+
+[project.scripts]
+tripo-studio-mcp = "tripo_studio_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

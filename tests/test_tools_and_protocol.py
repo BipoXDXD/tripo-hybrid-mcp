@@ -1,4 +1,4 @@
-"""Offline unit tests for all 28 MCP tools, job store, and JSON-RPC 2.0 stdio protocol."""
+"""Offline unit tests for base API tools, job store, and JSON-RPC 2.0 stdio protocol."""
 
 from __future__ import annotations
 
@@ -114,9 +114,9 @@ class TestToolsAndDryRunGuarantees(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_exact_28_tools_and_no_api_key_argument(self) -> None:
+    def test_exact_hybrid_tools_and_no_api_key_argument(self) -> None:
         tools = self.app.registry.list_tools()
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 60)
         for tool in tools:
             props = tool["inputSchema"].get("properties", {})
             self.assertNotIn("api_key", props)
@@ -264,7 +264,7 @@ class TestMcpStdioProtocol(unittest.TestCase):
             self.assertEqual(init_resp["result"]["protocolVersion"], "2025-03-26")
             self.assertEqual(init_resp["result"]["serverInfo"]["name"], "tripo-studio-mcp")
             self.assertEqual(ping_resp["result"], {})
-            self.assertEqual(len(list_resp["result"]["tools"]), 28)
+            self.assertEqual(len(list_resp["result"]["tools"]), 60)
             self.assertFalse(call_resp["result"]["isError"])
             self.assertEqual(bad_tool_resp["error"]["code"], ERR_INVALID_PARAMS)
             self.assertEqual(bad_method_resp["error"]["code"], ERR_METHOD_NOT_FOUND)

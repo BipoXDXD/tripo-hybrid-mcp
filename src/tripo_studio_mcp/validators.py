@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 from tripo_studio_mcp.protocol import ToolInputError
@@ -40,14 +41,12 @@ MODEL_3D_ALIASES: dict[str, str] = {
     "v3.0-20250812": "v3.0-20250812",
     "tripo-v3.0": "v3.0-20250812",
     "v3.0": "v3.0-20250812",
-    "v2.5-20250123": "v2.5-20250123",
-    "tripo-v2.5": "v2.5-20250123",
-    "v2.5": "v2.5-20250123",
 }
 TEXTURE_QUALITIES = frozenset({"fast", "standard", "detailed", "extreme"})
 GEOMETRY_QUALITIES = frozenset({"standard", "detailed"})
 TEXTURE_ALIGNMENTS = frozenset({"original_image", "geometry"})
 ORIENTATIONS = frozenset({"default", "align_image"})
+EXPORT_ORIENTATIONS = frozenset({"+x", "-x", "+y", "-y"})
 
 # 2D generation models and aliases
 DEFAULT_TEXT_TO_IMAGE_MODEL = "seedream_v4"
@@ -72,6 +71,7 @@ IMAGE_2D_ALIASES: dict[str, str] = {
 }
 IMAGE_OUTPUT_FORMATS = frozenset({"png", "jpg", "jpeg", "webp"})
 IMAGE_BACKGROUNDS = frozenset({"auto", "opaque", "transparent"})
+IMAGE_EDIT_TEMPLATES = frozenset({"t_pose", "character_completion", "3d_enhance", "variants", "figure"})
 MULTIVIEW_VIEWS = ("front", "left", "back", "right")
 MULTIVIEW_VIEW_SET = frozenset(MULTIVIEW_VIEWS)
 
@@ -83,13 +83,11 @@ TEXTURE_MODEL_ALIASES: dict[str, str] = {
     "tripo-v3.5": "v3.5-20260815",
     "v3.0-20250812": "v3.0-20250812",
     "v3.0": "v3.0-20250812",
-    "v2.5-20250123": "v2.5-20250123",
-    "v2.5": "v2.5-20250123",
 }
 
 # Convert options
 CONVERT_FORMATS = frozenset({"GLTF", "USDZ", "FBX", "OBJ", "STL", "3MF"})
-FBX_PRESETS = frozenset({"blender", "mixamo", "3dsmax"})
+FBX_PRESETS = frozenset({"blender", "mixamo", "3dsmax", "bake_scale"})
 
 # Decimate models
 DEFAULT_DECIMATE_MODEL = "v3.0"
@@ -108,10 +106,8 @@ SEGMENT_MODEL_ALIASES: dict[str, str] = {
     "v2.0-20260430": "v2.0-20260430",
     "v2.0": "v2.0-20260430",
     "v2": "v2.0-20260430",
-    "v1.0-20250506": "v1.0-20250506",
-    "v1.0": "v1.0-20250506",
-    "v1": "v1.0-20250506",
 }
+SEGMENT_GRANULARITIES = frozenset({"simple", "balanced", "detailed"})
 COMPLETION_MODES = frozenset({"ai_completion", "quick_cap"})
 SMART_SEGMENT_TYPES = frozenset({"model", "image"})
 SMART_SEGMENT_GRANULARITIES = frozenset({"coarse", "medium", "fine"})
@@ -131,7 +127,7 @@ RIG_MODEL_ALIASES: dict[str, str] = {
 RIG_TYPES = frozenset(
     {"biped", "quadruped", "hexapod", "octopod", "avian", "serpentine", "aquatic", "others"}
 )
-RIG_SPECS = frozenset({"mixamo", "tripo"})
+RIG_SPECS = frozenset({"mixamo", "tripo", "actorcore", "unity", "unreal", "vrm"})
 ANIM_OUT_FORMATS = frozenset({"glb", "fbx"})
 
 
@@ -301,12 +297,26 @@ def normalize_3d_model_version(raw: Any) -> str:
         return DEFAULT_3D_MODEL
     if not isinstance(raw, str) or not raw.strip():
         raise ToolInputError("model_version must be a non-empty string")
+    if raw.strip().lower() in {"v2.5", "tripo-v2.5", "v2.5-20250123"}:
+        raise ToolInputError("3D model v2.5-20250123 retired on 2026-12-01 (API code 2015); use v3.1-20260211, v3.0-20250812, P1-20260311 or P2-20260801")
     canonical = MODEL_3D_ALIASES.get(raw.strip().lower())
     if canonical is None:
         raise ToolInputError(
             f"Unsupported 3D model_version {raw!r}. Supported wire models: "
-            "P2-20260801, v3.1-20260211, P1-20260311, v3.0-20250812, v2.5-20250123."
+            "P2-20260801, v3.1-20260211, P1-20260311, v3.0-20250812."
         )
+    return canonical
+
+
+def normalize_texture_model_version(raw: Any, *, field: str = "model_version") -> str:
+    if raw is None:
+        return DEFAULT_TEXTURE_MODEL
+    value = require_non_empty_str(raw, field).lower()
+    if value in {"v2.5", "v2.5-20250123"}:
+        raise ToolInputError("Texture model v2.5-20250123 retired on 2026-12-01 (API code 2015); use v3.5-20260815 or v3.0-20250812")
+    canonical = TEXTURE_MODEL_ALIASES.get(value)
+    if canonical is None:
+        raise ToolInputError(f"Unsupported {field} {raw!r}; allowed texture versions: v3.5-20260815, v3.0-20250812")
     return canonical
 
 
@@ -347,6 +357,7 @@ def _validate_common_3d_options(args: dict[str, Any], *, is_multiview: bool = Fa
     generate_parts = optional_bool(args.get("generate_parts"), "generate_parts")
     auto_size = optional_bool(args.get("auto_size"), "auto_size")
     export_uv = optional_bool(args.get("export_uv"), "export_uv")
+    delight = optional_bool(args.get("delight"), "delight")
     compress = args.get("compress")
 
     texture_quality = args.get("texture_quality")
@@ -427,11 +438,19 @@ def _validate_common_3d_options(args: dict[str, Any], *, is_multiview: bool = Fa
                     f"Model {model_version} with smart_low_poly=true ({mode_label}) requires face_limit "
                     f"between 500 and {max_faces} (got {face_limit})"
                 )
-    elif model_version == "v2.5-20250123":
-        if texture_quality == "fast":
-            raise ToolInputError("Model v2.5-20250123 rejects texture_quality='fast'")
-        if smart_low_poly and generate_parts:
-            raise ToolInputError("smart_low_poly=true and generate_parts=true are mutually exclusive")
+        if not smart_low_poly and face_limit is not None:
+            max_faces = 150000 if quad else (2000000 if geometry_quality == "detailed" else
+                                           1500000 if model_version == "v3.1-20260211" else 1000000)
+            if face_limit > max_faces:
+                raise ToolInputError(f"Model {model_version} requires face_limit <= {max_faces} for this topology and geometry quality")
+        if generate_parts and (texture is not False or pbr is not False or quad):
+            raise ToolInputError("generate_parts=true requires texture=false and pbr=false, with quad=false and smart_low_poly=false")
+
+    # PBR forces texture on at the API; mirror that in the plan and estimate.
+    if pbr is True:
+        texture = True
+    elif texture is False and pbr is None:
+        pbr = False
 
     # Populate optional fields cleanly
     if texture is not None:
@@ -440,6 +459,10 @@ def _validate_common_3d_options(args: dict[str, Any], *, is_multiview: bool = Fa
         payload["pbr"] = pbr
     if texture_quality is not None:
         payload["texture_quality"] = texture_quality
+    if args.get("texture_version") is not None:
+        payload["texture_version"] = normalize_texture_model_version(args["texture_version"], field="texture_version")
+    if delight is not None:
+        payload["delight"] = delight
     if texture_alignment is not None:
         payload["texture_alignment"] = texture_alignment
     if geometry_quality is not None:
@@ -456,6 +479,11 @@ def _validate_common_3d_options(args: dict[str, Any], *, is_multiview: bool = Fa
         payload["auto_size"] = auto_size
     if export_uv is not None:
         payload["export_uv"] = export_uv
+    if args.get("export_orientation") is not None:
+        export_orientation = require_non_empty_str(args["export_orientation"], "export_orientation").lower()
+        if export_orientation not in EXPORT_ORIENTATIONS:
+            raise ToolInputError("export_orientation must be one of +x, -x, +y, -y")
+        payload["export_orientation"] = export_orientation
     if orientation is not None and not is_multiview:
         payload["orientation"] = orientation
     elif orientation is not None:
@@ -497,6 +525,9 @@ def build_image_to_model_payload(args: dict[str, Any]) -> dict[str, Any]:
     )
     payload = _validate_common_3d_options(args)
     payload["input"] = ref
+    autofix = optional_bool(args.get("enable_image_autofix"), "enable_image_autofix")
+    if autofix is not None:
+        payload["enable_image_autofix"] = autofix
     return payload
 
 
@@ -517,34 +548,7 @@ def build_multiview_to_model_payload(args: dict[str, Any]) -> dict[str, Any]:
             )
             validated_inputs: list[dict[str, Any]] = [single]
         else:
-            if not (2 <= len(raw_inputs) <= 4):
-                raise ToolInputError(
-                    "multiview inputs must be either [{task_id}] or 2 to 4 view objects [front, left?, back?, right?]"
-                )
-            if not isinstance(raw_inputs[0], dict) or not raw_inputs[0]:
-                raise ToolInputError("multiview inputs[0] (front view) is required and cannot be empty")
-            validated_inputs = []
-            non_empty = 0
-            for idx, item in enumerate(raw_inputs):
-                if not isinstance(item, dict):
-                    raise ToolInputError(f"inputs[{idx}] must be an object")
-                if not item:
-                    validated_inputs.append({})
-                    continue
-                validated_inputs.append(
-                    validate_input_ref(
-                        item,
-                        field=f"inputs[{idx}]",
-                        kind="image",
-                        allow_file_token=True,
-                        allow_url=True,
-                        allow_task_id=False,
-                        allow_file_path=True,
-                    )
-                )
-                non_empty += 1
-            if non_empty < 2:
-                raise ToolInputError("multiview-to-model requires at least 2 non-empty views (including front)")
+            validated_inputs = _validate_view_images(raw_inputs, "inputs")
     else:
         # Convenience named view arguments: multiview_task_id OR front + left/back/right
         mv_task = args.get("multiview_task_id")
@@ -606,6 +610,38 @@ def build_image_to_splat_payload(args: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _normalize_image_size(raw: Any, model: str, field: str) -> str:
+    size = require_non_empty_str(raw, field).lower().replace("k", "K")
+    if size == "auto" and model.startswith("chat_image_2"):
+        return size
+    tiers = {
+        "seedream_v4": {"2K", "4K"}, "seedream_v5": {"2K", "3K"},
+        "banana_pro": {"1K", "2K", "4K"}, "banana2": {"0.5K", "1K", "2K", "4K"},
+    }
+    if size in tiers.get(model, set()):
+        return size
+    match = re.fullmatch(r"([1-9][0-9]{0,5})x([1-9][0-9]{0,5})", size)
+    if match is None:
+        raise ToolInputError(f"Unsupported {field} {size!r} for {model}; use a documented model size or WIDTHxHEIGHT pixels")
+    width, height = map(int, match.groups())
+    if model == "banana2":
+        raise ToolInputError("banana2 requires a semantic size: 0.5K, 1K, 2K or 4K")
+    if model == "banana":
+        fixed = {"1024x1024", "832x1248", "1248x832", "864x1184", "1184x864", "896x1152",
+                 "1152x896", "768x1344", "1344x768", "1536x672", "2048x2048"}
+        if size not in fixed:
+            raise ToolInputError("banana only supports its documented fixed pixel sizes")
+    elif model.startswith("chat_image_2"):
+        if max(width, height) > 3840 or width % 16 or height % 16 or max(width, height) > 3 * min(width, height) or not 655360 <= width * height <= 8294400:
+            raise ToolInputError("Chat image size requires edges <=3840px and multiples of 16, aspect ratio <=3:1, and 655360–8294400 total pixels")
+    elif model.startswith("seedream"):
+        # Published bounds are rounded to 3.69–10.40 / 16.78 MP.
+        maximum = 10400000 if model == "seedream_v5" else 16780000
+        if not 3686400 <= width * height <= maximum or max(width, height) > 16 * min(width, height):
+            raise ToolInputError(f"{model} size requires ~3.69–{maximum / 1000000:.2f} MP and aspect ratio between 1:16 and 16:1")
+    return size
+
+
 def build_generate_image_payload(args: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
     """Validate 2D image generation arguments.
 
@@ -632,13 +668,25 @@ def build_generate_image_payload(args: dict[str, Any]) -> tuple[str, str, dict[s
     if mode == "image_to_image" and not (has_single or has_multi):
         raise ToolInputError("image_to_image mode requires 'input' or 'inputs'")
 
-    prompt = require_non_empty_str(args.get("prompt"), "prompt")
     model = normalize_2d_model(args.get("model"), mode=mode)
+    template = args.get("template")
+    if template is not None:
+        template = require_non_empty_str(template, "template").lower()
+        if template not in IMAGE_EDIT_TEMPLATES:
+            raise ToolInputError(f"Invalid template {template!r}; allowed: {', '.join(sorted(IMAGE_EDIT_TEMPLATES))}")
+    t_pose = optional_bool(args.get("t_pose"), "t_pose")
+    if t_pose is True:
+        if template is not None and template != "t_pose":
+            raise ToolInputError("t_pose=true conflicts with template; use template=t_pose or omit t_pose")
+        template = "t_pose"
+    if template is not None and mode != "image_to_image":
+        raise ToolInputError("template and t_pose=true require image_to_image input/inputs")
 
-    payload: dict[str, Any] = {
-        "model": model,
-        "prompt": prompt,
-    }
+    payload: dict[str, Any] = {"model": model}
+    if args.get("prompt") is not None or template is None:
+        payload["prompt"] = require_non_empty_str(args.get("prompt"), "prompt")
+    if template is not None:
+        payload["template"] = template
 
     negative = args.get("negative_prompt")
     if negative is not None:
@@ -664,13 +712,32 @@ def build_generate_image_payload(args: dict[str, Any]) -> tuple[str, str, dict[s
             raise ToolInputError("background='transparent' requires output_format='png'")
         payload["background"] = bg
 
-    for opt_str in ("aspect_ratio", "resolution", "size"):
-        if args.get(opt_str) is not None:
-            payload[opt_str] = require_non_empty_str(args[opt_str], opt_str)
+    if args.get("aspect_ratio") is not None:
+        payload["aspect_ratio"] = require_non_empty_str(args["aspect_ratio"], "aspect_ratio")
 
-    t_view = optional_bool(args.get("t_pose"), "t_pose")
-    if t_view is not None:
-        payload["t_pose"] = t_view
+    # The V3 API reads size only. Keep the legacy MCP resolution spelling as
+    # an alias so pricing and the submitted HTTP body use the same value.
+    sizes: dict[str, str] = {}
+    for name in ("size", "resolution"):
+        if args.get(name) is not None:
+            sizes[name] = _normalize_image_size(args[name], model, name)
+    if len(set(sizes.values())) > 1:
+        raise ToolInputError("size and resolution conflict; supply one output size or matching values")
+    if sizes:
+        payload["size"] = next(iter(sizes.values()))
+
+    if args.get("quality") is not None:
+        quality = require_non_empty_str(args["quality"], "quality").lower()
+        if model == "chat_image_2":
+            allowed_qualities = {"low", "medium", "high"}
+        elif model in {"chat_image_2.5_flare", "chat_image_2.5_sunburst"}:
+            allowed_qualities = {"low", "medium", "high", "xhigh", "max"}
+        else:
+            raise ToolInputError("quality is only supported by chat_image_2 and chat_image_2.5 models; omit it for this model")
+        if quality not in allowed_qualities:
+            raise ToolInputError(f"Invalid quality {quality!r} for {model}; allowed: {', '.join(sorted(allowed_qualities))}. quality=auto is not supported")
+        payload["quality"] = quality
+
     seed = optional_int(args.get("seed"), "seed", min_value=0)
     if seed is not None:
         payload["seed"] = seed
@@ -757,7 +824,53 @@ def build_edit_multiview_payload(args: dict[str, Any]) -> dict[str, Any]:
     return {"input": ref, "prompts": cleaned_prompts}
 
 
+def _validate_texture_image(value: Any, field: str, *, allow_object: bool = False) -> dict[str, Any]:
+    """Normalize the documented token/URL, typed reference and storage object forms."""
+    if isinstance(value, str):
+        clean = require_non_empty_str(value, field)
+        value = {"url" if "://" in clean else "file_token": clean}
+    if allow_object and isinstance(value, dict) and set(value) == {"object"}:
+        obj = value["object"]
+        if not isinstance(obj, dict) or set(obj) != {"bucket", "key"}:
+            raise ToolInputError(f"{field}.object must contain exactly bucket and key")
+        return {"object": {key: require_non_empty_str(obj[key], f"{field}.object.{key}") for key in ("bucket", "key")}}
+    return validate_input_ref(value, field=field, kind="image", allow_task_id=False)
+
+
+def _validate_view_images(raw: Any, field: str, *, exact_slots: bool = False) -> list[Any]:
+    if not isinstance(raw, list) or not 2 <= len(raw) <= 4:
+        raise ToolInputError(f"{field} requires 2 to 4 views with front and at least one other view")
+    keyed = any(isinstance(item, dict) and bool(set(item) & MULTIVIEW_VIEW_SET) for item in raw)
+    if keyed:
+        result: list[Any] = []
+        seen: set[str] = set()
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict) or len(item) != 1 or not set(item) <= MULTIVIEW_VIEW_SET:
+                raise ToolInputError(f"{field} must not mix view-key objects and positional references")
+            view, value = next(iter(item.items()))
+            if view in seen:
+                raise ToolInputError(f"{field} contains duplicate {view} view")
+            seen.add(view)
+            result.append({view: _validate_texture_image(value, f"{field}[{index}].{view}", allow_object=True)})
+        if "front" not in seen:
+            raise ToolInputError(f"{field} requires a front view")
+        return result
+    if exact_slots and len(raw) != 4:
+        raise ToolInputError(f"{field} positional format requires 4 slots [front, left, back, right]; use null for missing views")
+    result = []
+    for index, value in enumerate(raw):
+        if value is None or value == "" or value == {}:
+            result.append({})
+        else:
+            result.append(_validate_texture_image(value, f"{field}[{index}]"))
+    if not result[0] or sum(bool(item) for item in result) < 2:
+        raise ToolInputError(f"{field} requires front and at least one other non-empty view")
+    return result
+
+
 def build_texture_payload(args: dict[str, Any]) -> dict[str, Any]:
+    if "texture" in args:
+        raise ToolInputError("The V3 texture endpoint does not accept texture; omit it and configure pbr, texture_quality and texture_prompt")
     ref = validate_input_ref(
         args.get("input"),
         field="input",
@@ -768,15 +881,7 @@ def build_texture_payload(args: dict[str, Any]) -> dict[str, Any]:
         allow_file_path=True,
     )
     raw_mv = args.get("model_version")
-    if raw_mv is None:
-        model_version = DEFAULT_TEXTURE_MODEL
-    else:
-        mv_str = require_non_empty_str(raw_mv, "model_version").lower()
-        model_version = TEXTURE_MODEL_ALIASES.get(mv_str)
-        if model_version is None:
-            raise ToolInputError(
-                f"Unsupported texture model_version {raw_mv!r}; allowed: v3.5-20260815, v3.0-20250812, v2.5-20250123"
-            )
+    model_version = normalize_texture_model_version(raw_mv)
 
     payload: dict[str, Any] = {
         "input": ref,
@@ -788,14 +893,21 @@ def build_texture_payload(args: dict[str, Any]) -> dict[str, Any]:
         tq = require_non_empty_str(texture_quality, "texture_quality").lower()
         if tq not in TEXTURE_QUALITIES:
             raise ToolInputError(f"Invalid texture_quality {texture_quality!r}")
-        if model_version == "v2.5-20250123" and tq == "fast":
-            raise ToolInputError("Texture model v2.5-20250123 rejects texture_quality='fast'")
         payload["texture_quality"] = tq
 
-    for bool_key in ("texture", "pbr", "bake"):
+    for bool_key in ("pbr", "bake", "delight"):
         val = optional_bool(args.get(bool_key), bool_key)
         if val is not None:
             payload[bool_key] = val
+    # Pinning the effective model must not accidentally change the implicit
+    # API default: omitted model uses v3.5 with delight=false.
+    if raw_mv is None and "delight" not in payload:
+        payload["delight"] = False
+    if args.get("compress") is not None:
+        compress = require_non_empty_str(args["compress"], "compress")
+        if compress != "geometry":
+            raise ToolInputError("compress must be 'geometry'")
+        payload["compress"] = compress
 
     ta = args.get("texture_alignment")
     if ta is not None:
@@ -817,28 +929,22 @@ def build_texture_payload(args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_prompt, dict) or not raw_prompt:
             raise ToolInputError("texture_prompt must be a non-empty object")
         cleaned_tp: dict[str, Any] = {}
+        unknown = set(raw_prompt) - {"text", "style_image", "image", "images"}
+        if unknown:
+            raise ToolInputError(f"texture_prompt contains unsupported fields: {', '.join(sorted(unknown))}")
+        modes = [key for key in ("text", "image", "images") if raw_prompt.get(key) is not None]
+        if len(modes) != 1:
+            raise ToolInputError("texture_prompt requires exactly one of text, image or images")
+        if raw_prompt.get("style_image") is not None and modes != ["text"]:
+            raise ToolInputError("texture_prompt.style_image is only supported alongside text")
         if raw_prompt.get("text") is not None:
             cleaned_tp["text"] = require_non_empty_str(raw_prompt["text"], "texture_prompt.text")
         if raw_prompt.get("style_image") is not None:
-            cleaned_tp["style_image"] = validate_input_ref(
-                raw_prompt["style_image"],
-                field="texture_prompt.style_image",
-                kind="image",
-            )
+            cleaned_tp["style_image"] = _validate_texture_image(raw_prompt["style_image"], "texture_prompt.style_image")
         if raw_prompt.get("image") is not None:
-            cleaned_tp["image"] = validate_input_ref(
-                raw_prompt["image"],
-                field="texture_prompt.image",
-                kind="image",
-            )
+            cleaned_tp["image"] = _validate_texture_image(raw_prompt["image"], "texture_prompt.image")
         if raw_prompt.get("images") is not None:
-            imgs = raw_prompt["images"]
-            if not isinstance(imgs, list) or not imgs:
-                raise ToolInputError("texture_prompt.images must be a non-empty list")
-            cleaned_tp["images"] = [
-                validate_input_ref(item, field=f"texture_prompt.images[{i}]", kind="image")
-                for i, item in enumerate(imgs)
-            ]
+            cleaned_tp["images"] = _validate_view_images(raw_prompt["images"], "texture_prompt.images", exact_slots=True)
         if not cleaned_tp:
             raise ToolInputError("texture_prompt must specify text, image, images, or style_image")
         payload["texture_prompt"] = cleaned_tp
@@ -875,6 +981,7 @@ def build_convert_payload(args: dict[str, Any]) -> dict[str, Any]:
         "flatten_bottom",
         "pivot_to_center_bottom",
         "with_animation",
+        "animate_in_place",
         "pack_uv",
         "bake",
         "export_vertex_colors",
@@ -899,9 +1006,25 @@ def build_convert_payload(args: dict[str, Any]) -> dict[str, Any]:
     if scale_factor is not None:
         payload["scale_factor"] = scale_factor
 
-    for str_key in ("texture_format", "export_orientation"):
-        if args.get(str_key) is not None:
-            payload[str_key] = require_non_empty_str(args[str_key], str_key)
+    if args.get("texture_format") is not None:
+        texture_format = require_non_empty_str(args["texture_format"], "texture_format").upper()
+        if texture_format not in {"JPEG", "PNG", "WEBP", "BMP", "DPX", "HDR", "OPEN_EXR", "TARGA", "TIFF"}:
+            raise ToolInputError("Unsupported texture_format")
+        payload["texture_format"] = texture_format
+    if args.get("export_orientation") is not None:
+        axis = require_non_empty_str(args["export_orientation"], "export_orientation").lower()
+        if axis not in EXPORT_ORIENTATIONS:
+            raise ToolInputError("export_orientation must be one of +x, -x, +y, -y")
+        payload["export_orientation"] = axis
+    if args.get("texture_packaging") is not None:
+        packaging = require_non_empty_str(args["texture_packaging"], "texture_packaging").lower()
+        if packaging not in {"embedded", "zip"} or fmt != "FBX":
+            raise ToolInputError("texture_packaging must be embedded or zip and requires format=FBX")
+        payload["texture_packaging"] = packaging
+    if payload.get("force_symmetry") is True and payload.get("quad") is not True:
+        raise ToolInputError("force_symmetry=true requires quad=true")
+    if payload.get("export_vertex_colors") is True and fmt not in {"OBJ", "GLTF"}:
+        raise ToolInputError("export_vertex_colors=true is only valid for OBJ or GLTF")
 
     part_names = optional_str_list(args.get("part_names"), "part_names")
     if part_names is not None:
@@ -943,8 +1066,13 @@ def build_decimate_payload(args: dict[str, Any]) -> dict[str, Any]:
         if part_names is not None:
             raise ToolInputError("decimate model_version 'v1.0' does not accept part_names")
 
-    if smart_uv is True and model_version != "v3.0":
-        raise ToolInputError(f"smart_uv=true is only supported on decimate model_version 'v3.0' (got {model_version!r})")
+    if smart_uv is not None and model_version != "v3.0":
+        raise ToolInputError(f"smart_uv is only supported on decimate model_version 'v3.0' (got {model_version!r}); omit it on older models")
+    if face_limit is not None:
+        min_faces = 1 if model_version == "v1.0" else 500
+        max_faces = (150000 if quad else 2000000) if model_version == "v1.0" else (10000 if quad else 20000)
+        if not min_faces <= face_limit <= max_faces:
+            raise ToolInputError(f"Retopology {model_version} requires face_limit between {min_faces} and {max_faces} for this topology")
 
     payload: dict[str, Any] = {
         "input": ref,
@@ -995,12 +1123,25 @@ def build_segment_payload(args: dict[str, Any]) -> dict[str, Any]:
         model_version = DEFAULT_SEGMENT_MODEL
     else:
         mv_str = require_non_empty_str(raw_mv, "model_version").lower()
+        if mv_str in {"v1", "v1.0", "v1.0-20250506"}:
+            raise ToolInputError("Segmentation model v1.0-20250506 retired on 2026-12-01 (API code 2015); use v2.0-20260430")
         model_version = SEGMENT_MODEL_ALIASES.get(mv_str)
         if model_version is None:
             raise ToolInputError(
-                f"Unsupported segment model_version {raw_mv!r}; allowed: v2.0-20260430, v1.0-20250506"
+                f"Unsupported segment model_version {raw_mv!r}; allowed: v2.0-20260430"
             )
-    return {"input": ref, "model_version": model_version}
+    payload: dict[str, Any] = {"input": ref, "model_version": model_version}
+    if args.get("segmentation_granularity") is not None:
+        granularity = require_non_empty_str(args["segmentation_granularity"], "segmentation_granularity").lower()
+        if granularity not in SEGMENT_GRANULARITIES:
+            raise ToolInputError("segmentation_granularity must be simple, balanced or detailed")
+        payload["segmentation_granularity"] = granularity
+    split = optional_bool(args.get("split_by_connectivity"), "split_by_connectivity")
+    if split is not None:
+        payload["split_by_connectivity"] = split
+    if args.get("ref_image") is not None:
+        payload["ref_image"] = _validate_texture_image(args["ref_image"], "ref_image")
+    return payload
 
 
 def build_mesh_complete_payload(args: dict[str, Any]) -> dict[str, Any]:
@@ -1033,14 +1174,14 @@ def build_smart_segment_payload(args: dict[str, Any]) -> dict[str, Any]:
     if seg_type not in SMART_SEGMENT_TYPES:
         raise ToolInputError(f"Invalid seg_type {seg_type!r}; allowed: model, image")
 
-    # smartsegment strictly forbids task_id — only file_token or url (or file_path uploaded to file_token)
+    # The V3 API accepts successful tasks owned by the same API key.
     ref = validate_input_ref(
         args.get("input"),
         field="input",
         kind="model" if seg_type == "model" else "image",
         allow_file_token=True,
         allow_url=True,
-        allow_task_id=False,
+        allow_task_id=True,
         allow_file_path=True,
     )
 
@@ -1055,6 +1196,10 @@ def build_smart_segment_payload(args: dict[str, Any]) -> dict[str, Any]:
         "seg_type": seg_type,
         "granularity": granularity,
     }
+    if args.get("hint") is not None:
+        payload["hint"] = require_non_empty_str(args["hint"], "hint")
+    if seg_type == "model" and "file_path" in ref and Path(ref["file_path"]).suffix.lower() != ".glb":
+        raise ToolInputError("smart_segment with seg_type='model' requires GLB; convert the model to GLB first")
 
     raw_transform = args.get("transform")
     if seg_type == "model" and raw_transform is None:
@@ -1125,6 +1270,15 @@ def build_rig_payload(args: dict[str, Any]) -> dict[str, Any]:
         if spec not in RIG_SPECS:
             raise ToolInputError(f"Invalid spec {spec!r}; allowed: {', '.join(sorted(RIG_SPECS))}")
         payload["spec"] = spec
+    rig_type = payload.get("rig_type", "biped")
+    if model_version == "v1.0-20240301" and rig_type != "biped":
+        raise ToolInputError("Rig model v1.0-20240301 only supports biped; use v3.0-20260909 for other rig types")
+    if rig_type == "others" and model_version != DEFAULT_RIG_MODEL:
+        raise ToolInputError("rig_type=others requires v3.0-20260909")
+    if "spec" in payload and rig_type != "biped":
+        raise ToolInputError("spec only applies to rig_type=biped; omit it for creature rigs")
+    if payload.get("spec") in {"actorcore", "unity", "unreal", "vrm"} and model_version == "v1.0-20240301":
+        raise ToolInputError("actorcore/unity/unreal/vrm specifications require v3.0-20260909 (or the v2.5 biped route)")
 
     if args.get("out_format") is not None:
         fmt = require_non_empty_str(args["out_format"], "out_format").lower()

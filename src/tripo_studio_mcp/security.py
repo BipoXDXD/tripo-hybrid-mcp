@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
 import os
 from pathlib import Path
 import re
 import socket
 import tempfile
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +35,17 @@ _CHUNK_SIZE = 64 * 1024
 
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _TRIPO_KEY_RE = re.compile(r"\btsk_[A-Za-z0-9_-]{6,}\b")
+_OFFLINE_URL_VALIDATION: ContextVar[bool] = ContextVar("offline_url_validation", default=False)
+
+
+@contextmanager
+def offline_url_validation() -> Iterator[None]:
+    """Defer DNS checks in pure dry runs; restore full validation even after errors."""
+    token = _OFFLINE_URL_VALIDATION.set(True)
+    try:
+        yield
+    finally:
+        _OFFLINE_URL_VALIDATION.reset(token)
 
 
 def safe_filename_stem(raw: str, fallback: str = "asset") -> str:
@@ -113,6 +126,11 @@ def validate_https_url(url: str) -> str:
         pass
     else:
         _validate_ip_address(hostname)
+        return cleaned
+
+    if _OFFLINE_URL_VALIDATION.get():
+        # Literal private IPs and malformed URLs were rejected above. Hostname
+        # resolution is deferred until an approved operation validates again.
         return cleaned
 
     try:

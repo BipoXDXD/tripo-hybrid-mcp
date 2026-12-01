@@ -25,7 +25,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package
-        run: python -m pip install -e .
+        run: python -m pip install -e ".[studio]"
 
       - name: Run unit tests
         run: python -W error -m unittest discover -s tests -v
@@ -33,4 +33,6 @@ jobs:
       - name: CLI smoke tests
         run: |
           tripo-studio-mcp --version
-          tripo-studio-mcp --list-tools | python -c "import json, sys; data = json.load(sys.stdin); assert data['count'] == 28, data['count']; assert len(data['tools']) == 28"
+          tripo-studio-mcp --list-tools | python -c "import json, sys; data = json.load(sys.stdin); assert data['count'] == 60, data['count']; assert len(data['tools']) == 60"
+
+          tripo-studio-mcp --api-only --list-tools | python -c "import json, sys; assert json.load(sys.stdin)['count'] == 31"

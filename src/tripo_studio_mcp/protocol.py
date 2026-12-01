@@ -20,16 +20,18 @@ ERR_INVALID_PARAMS = -32602
 ERR_INTERNAL = -32603
 
 SERVER_INSTRUCTIONS = (
-    "Tripo Studio MCP is a local, zero-dependency MCP server for the Tripo V3 OpenAPI.\n"
-    "- Spending safety: all 16 paid tools default to dry-run (approved_spend=False), validating "
-    "all inputs locally without making network requests or uploading files.\n"
-    "- To execute a paid operation, pass approved_spend=True and (when estimated_credits is known) "
-    "max_credits >= estimated_credits.\n"
-    "- Free tools (tripo_plan, tripo_balance, tripo_usage, tripo_upload_image, tripo_upload_model, "
-    "tripo_import_model, tripo_task_status, tripo_task_wait, tripo_task_list, tripo_recent_jobs, "
-    "tripo_rig_check, tripo_download) never charge credits.\n"
-    "- Rate-limit retries happen only on idempotent read endpoints — paid and mutating endpoints "
-    "never auto-retry."
+    "Tripo 1.3.0 is an API-first MCP with optional Studio OAuth tools.\n"
+    "- Use tripo_hybrid_routes for explicit routes. API failures never switch to Studio.\n"
+    "- API tools spend API credits; tripo_studio_* tools use the separate Studio subscription.\n"
+    "- All paid operations default to offline dry-run. Obtain user approval before approved_spend=True.\n"
+    "- API paid calls require max_credits covering the local estimated upper bound; unknown costs block.\n"
+    "- Studio prices are dated references, not quotes. Known references require max_credits; unknown totals "
+    "require explicit accept_unknown_cost=True and cannot promise a hard cap. Never assume approval from a balance.\n"
+    "- Studio non-credit writes and transfer default to previews and require approved_write=True.\n"
+    "- tripo_estimate_cost validates offline and keeps API and Studio totals separate; budgets are local estimates.\n"
+    "- Paid and mutating endpoints never auto-retry. Studio writes with uncertain outcomes require explicit recovery.\n"
+    "- API task IDs, Studio asset IDs and motion IDs are separate. Transfer owned files explicitly.\n"
+    "- Studio OAuth uses --studio-login; ordinary tools never open a browser."
 )
 
 
@@ -49,13 +51,17 @@ class ToolDefinition:
     description: str
     input_schema: dict[str, Any]
     handler: Callable[[dict[str, Any]], Any]
+    annotations: dict[str, Any] | None = None
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        result = {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
         }
+        if self.annotations is not None:
+            result["annotations"] = self.annotations
+        return result
 
 
 class ToolRegistry:
@@ -227,7 +233,8 @@ class McpServer:
             )
 
         text = _serialize_payload(outcome)
-        return _ok_response(request_id, _tool_text_result(text, is_error=False))
+        is_error = isinstance(outcome, dict) and outcome.get("isError") is True
+        return _ok_response(request_id, _tool_text_result(text, is_error=is_error))
 
 
 def _serialize_payload(payload: Any) -> str:

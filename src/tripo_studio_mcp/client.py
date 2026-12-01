@@ -397,4 +397,5 @@ class TripoClient:
 
     def post_operation(self, endpoint: str, payload: dict[str, Any]) -> Any:
         """Send a mutating/paid POST request (never auto-retried)."""
-        return self.request_json("POST", endpoint, body=payload, idempotent_read=False)
+        from .wire import to_wire_payload
+        return self.request_json("POST", endpoint, body=to_wire_payload(endpoint, payload), idempotent_read=False)

@@ -48,7 +48,6 @@ class TestModelAliasesAnd3DConstraints(unittest.TestCase):
             "p1": "P1-20260311",
             "p1.0": "P1-20260311",
             "v3.0": "v3.0-20250812",
-            "v2.5": "v2.5-20250123",
         }
         for alias, wire in cases.items():
             self.assertEqual(normalize_3d_model_version(alias), wire)
@@ -118,11 +117,10 @@ class TestModelAliasesAnd3DConstraints(unittest.TestCase):
                 {"prompt": "chair", "model_version": "v3.1", "smart_low_poly": True, "quad": True, "face_limit": 10001}
             )
 
-    def test_v25_rejects_fast_texture_quality(self) -> None:
-        with self.assertRaises(ToolInputError):
-            build_text_to_model_payload({"prompt": "lamp", "model_version": "v2.5", "texture_quality": "fast"})
-        ok = build_text_to_model_payload({"prompt": "lamp", "model_version": "v2.5", "texture_quality": "standard"})
-        self.assertEqual(ok["texture_quality"], "standard")
+    def test_v25_is_retired_for_all_texture_qualities(self) -> None:
+        for quality in ("fast", "standard", "detailed", "extreme"):
+            with self.assertRaisesRegex(ToolInputError, "retired.*2026-12-01"):
+                build_text_to_model_payload({"prompt": "lamp", "model_version": "v2.5", "texture_quality": quality})
 
     def test_multiview_to_model_validation(self) -> None:
         by_task = build_multiview_to_model_payload({"inputs": [{"task_id": "mv-123"}]})
@@ -268,8 +266,10 @@ class Test2DAndPostProcessValidators(unittest.TestCase):
         self.assertEqual(dec1["face_limit"], 5000)
 
         # Segment & mesh complete
-        seg = build_segment_payload({"input": {"task_id": "t1"}, "model_version": "v1.0"})
-        self.assertEqual(seg["model_version"], "v1.0-20250506")
+        with self.assertRaisesRegex(ToolInputError, "retired"):
+            build_segment_payload({"input": {"task_id": "t1"}, "model_version": "v1.0"})
+        seg = build_segment_payload({"input": {"task_id": "t1"}, "model_version": "v2.0"})
+        self.assertEqual(seg["model_version"], "v2.0-20260430")
         comp = build_mesh_complete_payload(
             {"input": {"task_id": "seg-1"}, "completion_mode": "quick_cap", "part_names": ["arm"]}
         )
@@ -277,9 +277,9 @@ class Test2DAndPostProcessValidators(unittest.TestCase):
         with self.assertRaises(ToolInputError):
             build_mesh_complete_payload({"input": {"file_token": "tok"}})
 
-        # Smart segment: rejects task_id, requires 16-float transform for model
-        with self.assertRaises(ToolInputError):
-            build_smart_segment_payload({"input": {"task_id": "t1"}, "seg_type": "image"})
+        # Smart segment accepts successful owned tasks, requires a model transform.
+        ss_task = build_smart_segment_payload({"input": {"task_id": "t1"}, "seg_type": "image"})
+        self.assertEqual(ss_task["input"], {"task_id": "t1"})
         with self.assertRaises(ToolInputError):
             build_smart_segment_payload({"input": {"file_token": "tok"}, "seg_type": "model"})
         with self.assertRaises(ToolInputError):
@@ -408,7 +408,7 @@ class TestPricingAndSpendingGuards(unittest.TestCase):
                 130,
             )
 
-        var = estimate_operation_credits("text_to_image", {"model": "seedream_v4"})
+        var = estimate_operation_credits("unknown_operation", {})
         self.assertIsNone(var["estimated_credits"])
         self.assertEqual(var["pricing_mode"], "variable_server_billed")
 
@@ -459,9 +459,9 @@ class TestPricingAndSpendingGuards(unittest.TestCase):
             )
         )
 
-        # Variable billing: approved_spend=True works with or without valid max_credits, rejects invalid
-        variable = estimate_operation_credits("convert", {"format": "FBX"})
-        self.assertIsNone(
+        # Unknown billing cannot be constrained by a local cap: fail closed.
+        variable = estimate_operation_credits("unknown_operation", {})
+        with self.assertRaises(ToolInputError):
             enforce_spending_guard(
                 endpoint="/v3/models/convert",
                 payload={"format": "FBX"},
@@ -469,8 +469,7 @@ class TestPricingAndSpendingGuards(unittest.TestCase):
                 approved_spend=True,
                 max_credits=None,
             )
-        )
-        self.assertIsNone(
+        with self.assertRaises(ToolInputError):
             enforce_spending_guard(
                 endpoint="/v3/models/convert",
                 payload={"format": "FBX"},
@@ -478,7 +477,6 @@ class TestPricingAndSpendingGuards(unittest.TestCase):
                 approved_spend=True,
                 max_credits=50,
             )
-        )
         with self.assertRaises(ToolInputError):
             enforce_spending_guard(
                 endpoint="/v3/models/convert",

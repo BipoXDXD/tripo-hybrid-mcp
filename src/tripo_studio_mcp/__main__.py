@@ -16,7 +16,7 @@ from tripo_studio_mcp.protocol import ToolError
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="tripo-studio-mcp",
-        description="Zero-dependency local MCP stdio server for the Tripo V3 OpenAPI.",
+        description="API-first Tripo MCP with explicit optional Studio OAuth capabilities.",
     )
     parser.add_argument(
         "--region",
@@ -34,6 +34,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print JSON tool catalog and exit.",
     )
+    parser.add_argument("--api-only", action="store_true", help="Expose API tools without Studio wrappers or OAuth dependencies.")
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--studio-login", action="store_true", help="Explicitly sign in to Studio OAuth using the browser (free).")
+    auth.add_argument("--studio-status", action="store_true", help="Inspect local Studio credential presence without revealing credentials.")
     parser.add_argument(
         "--version",
         action="version",
@@ -53,7 +57,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    app = build_application(config=config)
+    if args.studio_login or args.studio_status:
+        from tripo_studio_mcp.studio_client import StudioClient
+
+        try:
+            client = StudioClient()
+            result = client.login() if args.studio_login else client.status()
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except ToolError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+
+    app = build_application(config=config, studio_enabled=False if args.api_only else None)
 
     if args.list_tools:
         payload = {

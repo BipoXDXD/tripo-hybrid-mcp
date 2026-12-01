@@ -1,1 +1,5 @@
-# Pure Python 3.11+ standard library only — zero third-party runtime dependencies.
+# The base API client, MCP/stdio server and local GLB inspection use only the
+# Python 3.11+ standard library. No third-party base runtime requirements.
+# Install the base package with: python -m pip install .
+# Studio OAuth and Studio tools require the optional extra declared in
+# pyproject.toml: python -m pip install ".[studio]"

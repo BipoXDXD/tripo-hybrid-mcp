@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 import re
 import time
@@ -16,7 +18,7 @@ from tripo_studio_mcp.pricing import (
     pricing_catalog_summary,
 )
 from tripo_studio_mcp.protocol import ToolDefinition, ToolError, ToolInputError
-from tripo_studio_mcp.security import download_https_file, safe_filename_stem, validate_https_url
+from tripo_studio_mcp.security import download_https_file, offline_url_validation, safe_filename_stem, validate_https_url
 from tripo_studio_mcp.validators import (
     CONVERT_FORMATS,
     DEFAULT_3D_MODEL,
@@ -72,6 +74,46 @@ _INPUT_REF_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_TEXTURE_IMAGE_REF_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        {"type": "string", "minLength": 1, "description": "Uploaded file token or public HTTPS image URL."},
+        {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in ("file_token", "url", "file_path")},
+            "minProperties": 1,
+            "maxProperties": 1,
+            "additionalProperties": False,
+        },
+    ],
+}
+_VIEW_IMAGE_REF_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        *_TEXTURE_IMAGE_REF_SCHEMA["anyOf"],
+        {
+            "type": "object", "required": ["object"],
+            "properties": {"object": {
+                "type": "object", "required": ["bucket", "key"],
+                "properties": {"bucket": {"type": "string"}, "key": {"type": "string"}},
+                "additionalProperties": False,
+            }},
+            "additionalProperties": False,
+        },
+    ],
+}
+_VIEW_ITEM_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        *_VIEW_IMAGE_REF_SCHEMA["anyOf"],
+        {"type": "null"},
+        {"type": "string", "maxLength": 0},
+        {"type": "object", "maxProperties": 0},
+        {
+            "type": "object", "minProperties": 1, "maxProperties": 1,
+            "properties": {view: _VIEW_IMAGE_REF_SCHEMA for view in ("front", "left", "back", "right")},
+            "additionalProperties": False,
+        },
+    ],
+}
+
 _SPENDING_SCHEMA_PROPS: dict[str, Any] = {
     "approved_spend": {
         "type": "boolean",
@@ -80,7 +122,7 @@ _SPENDING_SCHEMA_PROPS: dict[str, Any] = {
     },
     "max_credits": {
         "type": "number",
-        "description": "Credit cap (> 0). Required and must be >= estimated_credits when approved_spend=true for known-cost operations.",
+        "description": "Local credit limit (>0), required to cover the estimated upper bound when approved_spend=true. Unknown bounds block submission. Not a server-enforced billing cap.",
     },
 }
 
@@ -88,23 +130,26 @@ _COMMON_3D_PROPS: dict[str, Any] = {
     "model_version": {
         "type": "string",
         "default": DEFAULT_3D_MODEL,
-        "description": "3D wire model or alias: v3.1-20260211 (default), P2-20260801 (p2), P1-20260311 (p1), v3.0-20250812 (v3.0), v2.5-20250123 (v2.5).",
+        "description": "3D model or alias: v3.1-20260211 (default), P2-20260801 (p2), P1-20260311 (p1), v3.0-20250812 (v3.0). Legacy v2.5 retired on 2026-12-01.",
     },
     "texture": {"type": "boolean", "description": "Generate textures (default true)."},
     "pbr": {"type": "boolean", "description": "Generate PBR materials (default true)."},
     "texture_quality": {
         "type": "string",
         "enum": ["fast", "standard", "detailed", "extreme"],
-        "description": "Texture quality tier (v2.5 rejects 'fast').",
+        "description": "Fast/standard, detailed (HD), or extreme (8K). Fast runs on texture v3.5, including the v3.0 compatibility route.",
     },
+    "texture_version": {"type": "string", "description": "Independent texture version: v3.5-20260815 or v3.0-20250812 (runs as v3.5). Omitted: v3.5 with delight=false."},
+    "delight": {"type": "boolean", "description": "Remove baked-in lighting before texturing. Default false if texture_version is omitted or v3.0; true if v3.5 is explicit. Explicit value wins."},
     "texture_alignment": {"type": "string", "enum": ["original_image", "geometry"]},
     "geometry_quality": {"type": "string", "enum": ["standard", "detailed"]},
     "face_limit": {"type": "integer", "minimum": 1},
     "quad": {"type": "boolean"},
     "smart_low_poly": {"type": "boolean"},
-    "generate_parts": {"type": "boolean"},
+    "generate_parts": {"type": "boolean", "description": "Requires texture=false and pbr=false; incompatible with quad=true or smart_low_poly=true."},
     "auto_size": {"type": "boolean"},
     "export_uv": {"type": "boolean"},
+    "export_orientation": {"type": "string", "enum": ["+x", "-x", "+y", "-y"], "description": "Generation forward axis. Leave unset when planning post-processing; convert orientation at the last step."},
     "orientation": {"type": "string", "enum": ["default", "align_image"]},
     "model_seed": {"type": "integer", "minimum": 0},
     "texture_seed": {"type": "integer", "minimum": 0},
@@ -123,6 +168,19 @@ def _resolve_ref_upload(ref: dict[str, Any], client: TripoClient, *, kind: str) 
     return {"file_token": token}
 
 
+def _resolve_view_uploads(values: list[Any], client: TripoClient, *, kind: str) -> list[Any]:
+    result = []
+    for item in values:
+        if isinstance(item, dict) and len(item) == 1 and set(item) <= {"front", "left", "back", "right"}:
+            view, ref = next(iter(item.items()))
+            result.append({view: _resolve_ref_upload(ref, client, kind="image") if isinstance(ref, dict) else ref})
+        elif isinstance(item, dict) and item:
+            result.append(_resolve_ref_upload(item, client, kind=kind))
+        else:
+            result.append(item)
+    return result
+
+
 def _resolve_payload_uploads(
     payload: dict[str, Any],
     client: TripoClient,
@@ -133,23 +191,16 @@ def _resolve_payload_uploads(
     if isinstance(resolved.get("input"), dict):
         resolved["input"] = _resolve_ref_upload(resolved["input"], client, kind=primary_kind)
     if isinstance(resolved.get("inputs"), list):
-        new_inputs = []
-        for item in resolved["inputs"]:
-            if isinstance(item, dict) and item:
-                new_inputs.append(_resolve_ref_upload(item, client, kind=primary_kind))
-            else:
-                new_inputs.append(item)
-        resolved["inputs"] = new_inputs
+        resolved["inputs"] = _resolve_view_uploads(resolved["inputs"], client, kind=primary_kind)
+    if isinstance(resolved.get("ref_image"), dict):
+        resolved["ref_image"] = _resolve_ref_upload(resolved["ref_image"], client, kind="image")
     if isinstance(resolved.get("texture_prompt"), dict):
         tp = dict(resolved["texture_prompt"])
         for img_key in ("image", "style_image"):
             if isinstance(tp.get(img_key), dict):
                 tp[img_key] = _resolve_ref_upload(tp[img_key], client, kind="image")
         if isinstance(tp.get("images"), list):
-            tp["images"] = [
-                _resolve_ref_upload(item, client, kind="image") if isinstance(item, dict) else item
-                for item in tp["images"]
-            ]
+            tp["images"] = _resolve_view_uploads(tp["images"], client, kind="image")
         resolved["texture_prompt"] = tp
     return resolved
 
@@ -243,6 +294,13 @@ def build_tools(
             max_credits=args.get("max_credits"),
         )
         if dry_run is not None:
+            from .wire import to_wire_payload
+            try:
+                dry_run["wire_payload"] = to_wire_payload(endpoint, payload)
+            except ToolInputError:
+                # Dry runs never upload a local file just to obtain its token.
+                dry_run["wire_payload"] = None
+                dry_run["wire_payload_pending_upload"] = True
             return dry_run
 
         resolved_payload = _resolve_payload_uploads(payload, client, primary_kind=primary_kind)
@@ -284,7 +342,7 @@ def build_tools(
                     sample_payload["model_version"] = require_non_empty_str(args["model_version"], "model_version")
             elif op_name in {"text_to_model", "image_to_model", "multiview_to_model"}:
                 sample_payload["model_version"] = DEFAULT_3D_MODEL
-            for key in ("texture", "quad", "smart_low_poly", "generate_parts"):
+            for key in ("texture", "pbr", "quad", "smart_low_poly", "generate_parts", "delight"):
                 val = optional_bool(args.get(key), key)
                 if val is not None:
                     sample_payload[key] = val
@@ -296,6 +354,9 @@ def build_tools(
                 sample_payload["geometry_quality"] = require_non_empty_str(
                     args["geometry_quality"], "geometry_quality"
                 ).lower()
+            if args.get("texture_version") is not None:
+                from tripo_studio_mcp.validators import normalize_texture_model_version
+                sample_payload["texture_version"] = normalize_texture_model_version(args["texture_version"], field="texture_version")
             estimate = estimate_operation_credits(op_name, sample_payload)
 
         return {
@@ -306,6 +367,8 @@ def build_tools(
                 "text_to_image_model": DEFAULT_TEXT_TO_IMAGE_MODEL,
                 "image_to_image_model": DEFAULT_IMAGE_TO_IMAGE_MODEL,
                 "texture_model": DEFAULT_TEXTURE_MODEL,
+                "delight_when_texture_version_omitted": False,
+                "delight_when_v35_explicit": True,
                 "decimate_model": DEFAULT_DECIMATE_MODEL,
                 "segment_model": DEFAULT_SEGMENT_MODEL,
                 "rig_model": DEFAULT_RIG_MODEL,
@@ -729,7 +792,7 @@ def build_tools(
             primary_kind="model",
         )
 
-    return [
+    tool_definitions = [
         # --- Free tools (12) ---
         ToolDefinition(
             name="tripo_plan",
@@ -743,6 +806,9 @@ def build_tools(
                     },
                     "model_version": {"type": "string"},
                     "texture": {"type": "boolean"},
+                    "pbr": {"type": "boolean"},
+                    "texture_version": _COMMON_3D_PROPS["texture_version"],
+                    "delight": _COMMON_3D_PROPS["delight"],
                     "texture_quality": {"type": "string", "enum": ["fast", "standard", "detailed", "extreme"]},
                     "geometry_quality": {"type": "string", "enum": ["standard", "detailed"]},
                     "quad": {"type": "boolean"},
@@ -912,6 +978,7 @@ def build_tools(
                 "required": ["input"],
                 "properties": {
                     "input": _INPUT_REF_SCHEMA,
+                    "enable_image_autofix": {"type": "boolean", "default": False, "description": "Optimize a low-resolution or low-quality image before 3D generation."},
                     **_COMMON_3D_PROPS,
                     **_SPENDING_SCHEMA_PROPS,
                 },
@@ -927,8 +994,9 @@ def build_tools(
                 "properties": {
                     "inputs": {
                         "type": "array",
-                        "items": {"type": "object"},
-                        "description": "Either [{task_id}] or [front, left?, back?, right?] with >=2 non-empty views and front required.",
+                        "items": {"anyOf": [_VIEW_ITEM_SCHEMA, {"type": "object", "required": ["task_id"], "properties": {"task_id": {"type": "string"}}, "additionalProperties": False}]},
+                        "minItems": 1, "maxItems": 4,
+                        "description": "Either [{task_id}], view-key objects (front required, >=2 views), or 2-4 positional token/URL/reference slots [front,left,back,right]; use null or {} for gaps.",
                     },
                     "multiview_task_id": {"type": "string"},
                     "front": _INPUT_REF_SCHEMA,
@@ -962,9 +1030,8 @@ def build_tools(
             description="Generate 2D images via POST /v3/generation/text-to-image (default seedream_v4) or POST /v3/generation/image-to-image (default seedream_v5 when input/inputs provided). Paid; dry-run by default.",
             input_schema={
                 "type": "object",
-                "required": ["prompt"],
                 "properties": {
-                    "prompt": {"type": "string"},
+                    "prompt": {"type": "string", "description": "Required for text-to-image and when no image editing template is selected."},
                     "mode": {"type": "string", "enum": ["auto", "text_to_image", "image_to_image"], "default": "auto"},
                     "model": {"type": "string"},
                     "input": _INPUT_REF_SCHEMA,
@@ -973,9 +1040,11 @@ def build_tools(
                     "output_format": {"type": "string", "enum": ["png", "jpg", "jpeg", "webp"]},
                     "background": {"type": "string", "enum": ["auto", "opaque", "transparent"]},
                     "aspect_ratio": {"type": "string"},
-                    "resolution": {"type": "string"},
-                    "size": {"type": "string"},
-                    "t_pose": {"type": "boolean"},
+                    "resolution": {"type": "string", "description": "Legacy alias for size; sent to V3 as size. Must match size if both are supplied."},
+                    "size": {"type": "string", "description": "Output size (model-specific semantic tier such as 2K or WIDTHxHEIGHT pixels); default 2048x2048."},
+                    "quality": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Chat image models only; default low. chat_image_2 supports low/medium/high; chat_image_2.5_flare and sunburst also support xhigh/max. auto is unsupported. Higher tiers cost more."},
+                    "template": {"type": "string", "enum": ["t_pose", "character_completion", "3d_enhance", "variants", "figure"], "description": "Image-to-image editing template. Makes prompt optional."},
+                    "t_pose": {"type": "boolean", "description": "Legacy alias: true becomes template=t_pose; false is omitted. Requires image-to-image references."},
                     "seed": {"type": "integer", "minimum": 0},
                     **_SPENDING_SCHEMA_PROPS,
                 },
@@ -1034,20 +1103,22 @@ def build_tools(
                 "properties": {
                     "input": _INPUT_REF_SCHEMA,
                     "model_version": {"type": "string", "default": DEFAULT_TEXTURE_MODEL},
-                    "texture": {"type": "boolean"},
                     "pbr": {"type": "boolean"},
                     "bake": {"type": "boolean"},
+                    "delight": {"type": "boolean", "description": "Remove baked-in lighting. Default false if model_version omitted or v3.0, true if v3.5 is explicit. Explicit value wins."},
+                    "compress": {"type": "string", "enum": ["geometry"]},
                     "texture_quality": {"type": "string", "enum": ["fast", "standard", "detailed", "extreme"]},
                     "texture_alignment": {"type": "string", "enum": ["original_image", "geometry"]},
                     "texture_seed": {"type": "integer", "minimum": 0},
                     "part_names": {"type": "array", "items": {"type": "string"}},
                     "texture_prompt": {
                         "type": "object",
+                        "description": "Exactly one of text, image or images. style_image may accompany text only. Multiview needs front and >=2 views; positional mode has exactly 4 slots.",
                         "properties": {
                             "text": {"type": "string"},
-                            "image": _INPUT_REF_SCHEMA,
-                            "style_image": _INPUT_REF_SCHEMA,
-                            "images": {"type": "array", "items": _INPUT_REF_SCHEMA},
+                            "image": _TEXTURE_IMAGE_REF_SCHEMA,
+                            "style_image": _TEXTURE_IMAGE_REF_SCHEMA,
+                            "images": {"type": "array", "minItems": 2, "maxItems": 4, "items": _VIEW_ITEM_SCHEMA},
                         },
                         "additionalProperties": False,
                     },
@@ -1066,7 +1137,8 @@ def build_tools(
                 "properties": {
                     "input": _INPUT_REF_SCHEMA,
                     "format": {"type": "string", "enum": ["GLTF", "USDZ", "FBX", "OBJ", "STL", "3MF"]},
-                    "fbx_preset": {"type": "string", "enum": ["blender", "mixamo", "3dsmax"]},
+                    "fbx_preset": {"type": "string", "enum": ["blender", "mixamo", "3dsmax", "bake_scale"]},
+                    "texture_packaging": {"type": "string", "enum": ["embedded", "zip"], "description": "FBX only. Embedded textures or ZIP with a companion .fbm folder."},
                     "quad": {"type": "boolean"},
                     "force_symmetry": {"type": "boolean"},
                     "face_limit": {"type": "integer", "minimum": 1},
@@ -1077,6 +1149,7 @@ def build_tools(
                     "pivot_to_center_bottom": {"type": "boolean"},
                     "scale_factor": {"type": "number", "exclusiveMinimum": 0},
                     "with_animation": {"type": "boolean"},
+                    "animate_in_place": {"type": "boolean"},
                     "pack_uv": {"type": "boolean"},
                     "bake": {"type": "boolean"},
                     "part_names": {"type": "array", "items": {"type": "string"}},
@@ -1132,6 +1205,9 @@ def build_tools(
                 "properties": {
                     "input": _INPUT_REF_SCHEMA,
                     "model_version": {"type": "string", "default": DEFAULT_SEGMENT_MODEL},
+                    "segmentation_granularity": {"type": "string", "enum": ["simple", "balanced", "detailed"], "description": "Default balanced. Ignored when ref_image is supplied."},
+                    "split_by_connectivity": {"type": "boolean", "description": "Default true. Ignored when ref_image is supplied."},
+                    "ref_image": {**_TEXTURE_IMAGE_REF_SCHEMA, "description": "Optional semantic segmentation mask; token, HTTPS URL or local image. Overrides granularity and connectivity options."},
                     **_SPENDING_SCHEMA_PROPS,
                 },
                 "additionalProperties": False,
@@ -1165,7 +1241,7 @@ def build_tools(
         ),
         ToolDefinition(
             name="tripo_smart_segment",
-            description="Smart-segment a model or image (POST /v3/mesh/smartsegment; requires file_token/url/file_path — rejects task_id). Paid; dry-run by default.",
+            description="Smart-segment a model or image (POST /v3/mesh/smartsegment). Accepts token/URL/local file or a successful task owned by the same API key; model inputs must be GLB. Paid; dry-run by default.",
             input_schema={
                 "type": "object",
                 "required": ["input", "seg_type"],
@@ -1174,6 +1250,7 @@ def build_tools(
                         "type": "object",
                         "properties": {
                             "file_token": {"type": "string"},
+                            "task_id": {"type": "string"},
                             "url": {"type": "string"},
                             "file_path": {"type": "string"},
                         },
@@ -1181,6 +1258,7 @@ def build_tools(
                     },
                     "seg_type": {"type": "string", "enum": ["model", "image"]},
                     "granularity": {"type": "string", "enum": ["coarse", "medium", "fine"], "default": "medium"},
+                    "hint": {"type": "string", "description": "Text identifying parts to segment."},
                     "transform": {
                         "type": "array",
                         "items": {"type": "number"},
@@ -1207,7 +1285,7 @@ def build_tools(
                         "type": "string",
                         "enum": ["biped", "quadruped", "hexapod", "octopod", "avian", "serpentine", "aquatic", "others"],
                     },
-                    "spec": {"type": "string", "enum": ["mixamo", "tripo"]},
+                    "spec": {"type": "string", "enum": ["mixamo", "tripo", "actorcore", "unity", "unreal", "vrm"], "description": "Biped skeleton convention; actorcore/unity/unreal/vrm use v3.0 (including v2.5 biped compatibility)."},
                     "out_format": {"type": "string", "enum": ["glb", "fbx"], "default": "glb"},
                     **_SPENDING_SCHEMA_PROPS,
                 },
@@ -1238,11 +1316,29 @@ def build_tools(
                     "out_format": {"type": "string", "enum": ["glb", "fbx"], "default": "glb"},
                     "animate_in_place": {"type": "boolean"},
                     "export_with_geometry": {"type": "boolean"},
-                    "bake_animation": {"type": "boolean"},
+                    "bake_animation": {"type": "boolean", "description": "Deprecated compatibility parameter; ignored by the V3 API."},
                     **_SPENDING_SCHEMA_PROPS,
                 },
                 "additionalProperties": False,
             },
             handler=handle_animate,
         ),
+    ]
+
+    def wrap_paid(handler: Callable[[dict[str, Any]], Any]) -> Callable[[dict[str, Any]], Any]:
+        @wraps(handler)
+        def checked(args: dict[str, Any]) -> Any:
+            if args.get("approved_spend") is True:
+                return handler(args)
+            with offline_url_validation():
+                result = handler(args)
+            if isinstance(result, dict) and result.get("dry_run") is True:
+                result["url_validation"] = "syntax_and_literal_ips_only; DNS deferred until approved execution"
+            return result
+        return checked
+
+    return [
+        replace(tool, handler=wrap_paid(tool.handler))
+        if "approved_spend" in tool.input_schema.get("properties", {}) else tool
+        for tool in tool_definitions
     ]

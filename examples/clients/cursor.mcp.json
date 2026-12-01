@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "tripo-hybrid": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0",
+        "tripo-studio-mcp"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "TRIPO_REGION": "ov",
+        "TRIPO_KEYCHAIN_SERVICE": "tripo-api-key"
+      }
+    }
+  }
+}

@@ -36,3 +36,6 @@ jobs:
           tripo-studio-mcp --list-tools | python -c "import json, sys; data = json.load(sys.stdin); assert data['count'] == 60, data['count']; assert len(data['tools']) == 60"
 
           tripo-studio-mcp --api-only --list-tools | python -c "import json, sys; assert json.load(sys.stdin)['count'] == 31"
+
+      - name: Client configuration and stdio compatibility
+        run: python -W error scripts/check_client_configs.py --executable "$(command -v tripo-studio-mcp)"

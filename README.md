@@ -150,95 +150,48 @@ For API-only development, install with `python -m pip install -e .` and launch w
 security add-generic-password -a "$USER" -s "tripo-api-key" -w "<YOUR_TRIPO_API_KEY>" -U
 ```
 
-On Linux/Windows (or CI), export `TRIPO_API_KEY` in your MCP server environment configuration instead.
+On Linux/Windows (or CI), provide `TRIPO_API_KEY` through the client's process environment or private secret settings. Do not commit the key. GUI clients may not inherit variables exported in a terminal; see the [client-specific environment instructions](docs/CLIENTS.md#credentials-and-environment).
 
 ---
 
 ## MCP Client Configuration
 
-These configurations run the full hybrid installation. Complete `--studio-login` once before using Studio tools; configure your own API key for OpenAPI tools. For API-only clients, remove `[studio]` from the package requirement and append `--api-only` to the server arguments.
+Claude Code, Codex, Cursor and Antigravity can launch the server as a local **stdio** MCP process. Use the separate instructions below and the [complete client guide](docs/CLIENTS.md), including credentials, Windows paths and troubleshooting. The examples contain no API keys and pin the hybrid package with `[studio]` at `v1.3.0`.
+
+Before configuring a client, run the hybrid `uvx --from ... --list-tools` command in [Quick Installation](#quick-installation) once to populate the package cache. Complete the explicit `--studio-login` command above before using Studio tools. Package downloads can otherwise delay a client's first connection; ordinary MCP startup never opens a login browser.
+
+The templates cover configuration and stdio protocol compatibility; they are not evidence of a native end-to-end test in each client. For API-only clients, remove `[studio]` from the package requirement and append `--api-only` to the server arguments.
 
 ### Claude Code
 
-**CLI one-liner (macOS Keychain):**
+Register a user-scoped stdio server; this macOS example uses the existing Keychain service:
 
 ```bash
-claude mcp add tripo-hybrid -e TRIPO_KEYCHAIN_SERVICE=tripo-api-key -e TRIPO_KEYCHAIN_ONLY=1 -- uvx --from 'tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0' tripo-studio-mcp
+claude mcp add --transport stdio --scope user tripo-hybrid -- uvx --from 'tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0' tripo-studio-mcp
 ```
 
-**Project-level `.mcp.json`** (or user-level **`~/.claude.json`** under `"mcpServers"`):
-
-```json
-{
-  "mcpServers": {
-    "tripo-hybrid": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0",
-        "tripo-studio-mcp"
-      ],
-      "env": {
-        "TRIPO_API_KEY": "${TRIPO_API_KEY}",
-        "TRIPO_REGION": "ov"
-      }
-    }
-  }
-}
-```
+For a project configuration, merge the [Claude Code JSON template](examples/clients/claude-code.mcp.json) into `.mcp.json` at the project root. Reload and check `/mcp`. See the [Claude Code instructions](docs/CLIENTS.md#claude-code) for environment-variable handling.
 
 ### OpenAI Codex
 
-**CLI one-liner (recommended macOS Keychain-only mode):**
+Register the stdio command with the CLI:
 
 ```bash
 codex mcp add tripo-hybrid \
-  --env TRIPO_KEYCHAIN_SERVICE=tripo-api-key \
-  --env TRIPO_KEYCHAIN_ONLY=1 \
   -- uvx --from 'tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0' tripo-studio-mcp
 ```
 
-**`~/.codex/config.toml`:**
+Merge the [Codex TOML template](examples/clients/codex.config.toml) into `~/.codex/config.toml`. Its `env_vars = ["TRIPO_API_KEY"]` forwards an existing process variable without storing its value. Check `codex mcp list` or `/mcp`; see the [Codex instructions](docs/CLIENTS.md#openai-codex).
 
-```toml
-[mcp_servers.tripo-hybrid]
-command = "uvx"
-args = [
-  "--from",
-  "tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0",
-  "tripo-studio-mcp",
-]
+### Cursor
 
-[mcp_servers.tripo-hybrid.env]
-TRIPO_KEYCHAIN_SERVICE = "tripo-api-key"
-TRIPO_KEYCHAIN_ONLY = "1"
-TRIPO_REGION = "ov"
-```
+Merge the [Cursor JSON template](examples/clients/cursor.mcp.json) into project `.cursor/mcp.json` or global `~/.cursor/mcp.json`. Reload the server in Cursor's MCP settings and check its status. Cursor's environment interpolation differs from Claude Code's; follow the [Cursor instructions](docs/CLIENTS.md#cursor).
 
-### Other MCP Stdio Clients (Antigravity, Claude Desktop, Cursor)
+### Antigravity
 
-```json
-{
-  "mcpServers": {
-    "tripo-hybrid": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "tripo-studio-mcp[studio] @ git+https://github.com/BipoXDXD/tripo-hybrid-mcp.git@v1.3.0",
-        "tripo-studio-mcp",
-        "--output-dir",
-        "/path/to/your/tripo-outputs"
-      ],
-      "env": {
-        "TRIPO_REGION": "ov",
-        "TRIPO_KEYCHAIN_SERVICE": "tripo-api-key"
-      }
-    }
-  }
-}
-```
+Open **MCP Servers → Manage MCP Servers → View raw config**, then merge the [Antigravity JSON template](examples/clients/antigravity.mcp_config.json). Current documented paths are global `~/.gemini/config/mcp_config.json` and workspace `.agents/mcp_config.json`; use the path shown by your installed app. Configure the local `command`/`args` entry and reload. See the [Antigravity instructions](docs/CLIENTS.md#antigravity).
 
-*(If installed via `pip` or `.venv`, replace `"command": "uvx"` and `"args"` with `"command": "tripo-studio-mcp"` or `"/path/to/.venv/bin/tripo-studio-mcp"`.)*
+With a pip or virtual-environment installation, set `command` to the installed `tripo-studio-mcp` executable and remove the uvx-specific `--from`, package requirement and executable-name arguments. Preserve any server flags such as `--api-only` or `--output-dir`.
 
 ---
 

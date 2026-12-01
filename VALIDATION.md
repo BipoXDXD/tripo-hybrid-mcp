@@ -34,6 +34,12 @@ The tests use fixtures and mocked service transports. Running them does not auth
 
 Those paid results belong to the 1.2.0 implementation check. They were not repeated as new paid 1.3.0 executions. No account balances, credentials, signed URLs, task identifiers or private asset files are published with this validation summary.
 
+## Client configuration compatibility
+
+The repository includes separate examples for Claude Code, Codex, Cursor and Antigravity. All four pinned `uvx` commands were launched from the public Git source and passed MCP initialization, discovery of 60 tools, routing inspection and a local GLB inspection with the input hash preserved. No Tripo service call or model-client prompt was executed by this check.
+
+Run `python scripts/check_client_configs.py` for offline configuration validation, or pass `--executable /absolute/path/to/tripo-studio-mcp` to exercise a locally installed server. `--smoke` executes the configured `uvx` commands and may download dependencies. This verifies the configuration and stdio transport, not native-client UI behavior, workspace discovery, authentication forwarding or end-to-end generation inside all four products. Consult [client setup](docs/CLIENTS.md) for the client-specific configuration locations and credential handling.
+
 ## Remaining gaps
 
 - Paid end-to-end generation for `tripo_image_to_splat` and `tripo_smart_segment` was not executed. Their validation is limited to local contracts and dry-runs.
